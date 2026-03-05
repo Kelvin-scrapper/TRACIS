@@ -9,6 +9,121 @@ import pandas as pd
 import json
 import re
 import argparse
+import subprocess
+import os
+import urllib.request
+import zipfile
+import tempfile
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def get_chrome_full_version():
+    """Return the full installed Chrome version string (e.g. '145.0.7632.117'), or None."""
+    # 1. Windows registry
+    try:
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for key_path in (
+                r"Software\Google\Chrome\BLBeacon",
+                r"Software\Chromium\BLBeacon",
+                r"SOFTWARE\WOW6432Node\Google\Chrome\BLBeacon",
+            ):
+                try:
+                    with winreg.OpenKey(hive, key_path) as key:
+                        version, _ = winreg.QueryValueEx(key, "version")
+                        if re.match(r"\d+\.\d+\.\d+\.\d+", version):
+                            return version
+                except OSError:
+                    continue
+    except ImportError:
+        pass
+
+    # 2. Known paths + --version flag
+    candidates = [
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+    ]
+    uc_exe = uc.find_chrome_executable()
+    if uc_exe:
+        candidates.insert(0, uc_exe)
+
+    for chrome_exe in candidates:
+        if not chrome_exe or not os.path.isfile(chrome_exe):
+            continue
+        try:
+            result = subprocess.run(
+                [chrome_exe, "--version"],
+                capture_output=True, text=True, timeout=5,
+                creationflags=_NO_WINDOW,
+            )
+            output = result.stdout.strip() or result.stderr.strip()
+            match = re.search(r"(\d+\.\d+\.\d+\.\d+)", output)
+            if match:
+                return match.group(1)
+        except Exception:
+            continue
+
+    return None
+
+
+def get_chromedriver_path(chrome_version):
+    """Download ChromeDriver matching chrome_version from the CfT API and return its path.
+
+    Uses a local cache so the download only happens once per version.
+    Returns None if the download fails.
+    """
+    major = chrome_version.split(".")[0]
+    cache_dir = os.path.join(os.getenv("LOCALAPPDATA", tempfile.gettempdir()), "chromedriver_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    exe_path = os.path.join(cache_dir, f"chromedriver_{chrome_version}.exe")
+
+    if os.path.isfile(exe_path):
+        return exe_path
+
+    try:
+        api_url = "https://googlechromelabs.github.io/chrome-for-testing/latest-patch-versions-per-build-with-downloads.json"
+        print(f"Fetching ChromeDriver list from CfT API...")
+        with urllib.request.urlopen(api_url, timeout=15) as resp:
+            data = json.load(resp)
+
+        builds = data.get("builds", {})
+        # Find builds matching our major version, pick the closest to our full version
+        matching = {k: v for k, v in builds.items() if k.startswith(f"{major}.")}
+        if not matching:
+            print(f"No ChromeDriver found for Chrome {major} in CfT API.")
+            return None
+
+        # Prefer exact build match, otherwise take the latest available patch
+        build_key = chrome_version if chrome_version in matching else sorted(matching.keys())[-1]
+        downloads = matching[build_key].get("downloads", {}).get("chromedriver", [])
+
+        win_url = next((d["url"] for d in downloads if d["platform"] == "win64"), None)
+        if not win_url:
+            win_url = next((d["url"] for d in downloads if d["platform"] == "win32"), None)
+        if not win_url:
+            print(f"No Windows ChromeDriver URL found for build {build_key}.")
+            return None
+
+        print(f"Downloading ChromeDriver {build_key} from CfT...")
+        zip_path = exe_path + ".zip"
+        urllib.request.urlretrieve(win_url, zip_path)
+
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for name in zf.namelist():
+                if name.lower().endswith("chromedriver.exe"):
+                    with zf.open(name) as src, open(exe_path, "wb") as dst:
+                        dst.write(src.read())
+                    break
+
+        os.remove(zip_path)
+        print(f"ChromeDriver {build_key} ready at {exe_path}")
+        return exe_path
+
+    except Exception as e:
+        print(f"ChromeDriver download failed: {e}")
+        return None
 
 # ==================== CONFIGURATION ====================
 # Browser Settings
@@ -73,8 +188,17 @@ def setup_driver(headless=None):
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
 
-    # Use undetected-chromedriver
-    driver = uc.Chrome(options=options, use_subprocess=True)
+    # Auto-detect Chrome version and download matching ChromeDriver
+    chrome_version = get_chrome_full_version()
+    print(f"Detected Chrome version: {chrome_version}")
+    chromedriver_path = get_chromedriver_path(chrome_version) if chrome_version else None
+
+    if chromedriver_path:
+        driver = uc.Chrome(options=options, use_subprocess=True, driver_executable_path=chromedriver_path)
+    else:
+        # Fall back to uc's built-in downloader with major version hint
+        major = int(chrome_version.split(".")[0]) if chrome_version else None
+        driver = uc.Chrome(options=options, use_subprocess=True, version_main=major)
     return driver
 
 def accept_cookies(driver):
